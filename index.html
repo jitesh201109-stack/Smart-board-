@@ -18,6 +18,11 @@ input[type=color]{width:38px;height:38px;border:0;background:none;flex-shrink:0}
 #shapes{flex-wrap:wrap}
 canvas{flex:1;width:100%;min-height:0;touch-action:none;background:#fff repeating-linear-gradient(#0000 0 39px,#dde3ee 39px 40px)}
 footer{justify-content:center}
+#gesturePanel{position:fixed;right:10px;top:64px;width:150px;background:#182033;color:#fff;border-radius:14px;padding:7px;z-index:20;box-shadow:0 4px 18px #0004}
+#gesturePanel[hidden]{display:none}
+#gestureVideo{width:100%;display:block;border-radius:9px;transform:scaleX(-1);background:#000;aspect-ratio:4/3;object-fit:cover}
+#gestureStatus{font-size:12px;padding:5px 2px;line-height:1.35}
+#gestureCursor{position:fixed;width:18px;height:18px;border:3px solid #ff3b30;border-radius:50%;pointer-events:none;z-index:30;display:none;transform:translate(-50%,-50%);box-shadow:0 0 0 3px #fff9}
 </style>
 </head>
 <body>
@@ -40,6 +45,7 @@ footer{justify-content:center}
   <button id="select" title="Select">👆</button>
   <button id="shapeBtn" title="Shapes">🔷</button>
   <button id="fill" title="Fill">🪣</button>
+  <button id="gestureBtn" title="Gesture Draw (Camera)">🖐️</button>
   <input id="shade" type="range" min="10" max="100" value="50" title="Fill halka ya gehra" aria-label="Fill halka ya gehra">
   <button id="undo" title="Undo">↶</button>
   <input id="color" type="color" value="#1d2330" title="Rang">
@@ -47,6 +53,7 @@ footer{justify-content:center}
 </nav>
 <div id="shapes" hidden></div>
 <canvas id="c"></canvas>
+<div id="gesturePanel" hidden><video id="gestureVideo" autoplay playsinline muted></video><div id="gestureStatus">Camera band hai</div></div><div id="gestureCursor"></div>
 <footer>
   <button id="prev">‹</button><span id="pno"></span><button id="next">›</button>
   <button id="addp">＋ Page</button><button id="delp">Page hatao</button>
@@ -293,6 +300,131 @@ $('file').onchange=async e=>{
     }
   }catch(err){alert('File import nahi ho payi')}
 };
+
+
+/* ---------- Camera hand gestures (add-on; existing tools remain unchanged) ---------- */
+let gestureStream=null,gestureRunning=false,gestureLandmarker=null,gestureRAF=0;
+let gestureLast=null,gestureEraseSince=0,gestureErased=false,gestureLastPoint=null;
+const gestureBtn=$('gestureBtn'),gestureVideo=$('gestureVideo'),gestureStatus=$('gestureStatus'),gestureCursor=$('gestureCursor');
+const gesturePanel=$('gesturePanel');
+
+async function loadHandTracker(){
+  if(gestureLandmarker)return gestureLandmarker;
+  const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+  const {FilesetResolver,HandLandmarker}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+  const vision=await FilesetResolver.forVisionTasks(base);
+  const make=delegate=>HandLandmarker.createFromOptions(vision,{
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate},
+    runningMode:'VIDEO',numHands:1
+  });
+  try{gestureLandmarker=await make('GPU')}catch(e){gestureLandmarker=await make('CPU')}
+  return gestureLandmarker;
+}
+function fingerUp(l,tip,pip){return l[tip].y<l[pip].y-.015}
+function gestureType(l){
+  const index=fingerUp(l,8,6),middle=fingerUp(l,12,10),ring=fingerUp(l,16,14),pinky=fingerUp(l,20,18);
+  const wrist=l[0],tips=[8,12,16,20].map(i=>Math.hypot(l[i].x-wrist.x,l[i].y-wrist.y));
+  const palm=tips.every(v=>v>.22);
+  if(palm&&index&&middle&&ring&&pinky)return 'erase';
+  if(index&&middle&&!ring&&!pinky)return 'draw';
+  if(index&&!middle&&!ring&&!pinky)return 'cursor';
+  return 'idle';
+}
+function gesturePoint(l){
+  const r=cv.getBoundingClientRect();
+  return [Math.max(0,Math.min(cv.width,(1-l[8].x)*r.width)),Math.max(0,Math.min(cv.height,l[8].y*r.height))];
+}
+function gestureLoop(){
+  if(!gestureRunning)return;
+  if(gestureVideo.readyState>=2&&gestureLandmarker){
+    const result=gestureLandmarker.detectForVideo(gestureVideo,performance.now());
+    if(result.landmarks&&result.landmarks.length){
+      const l=result.landmarks[0],type=gestureType(l),q=gesturePoint(l);
+      if(gestureLast==='draw'&&type!=='draw')store();
+      const rect=cv.getBoundingClientRect();
+      gestureCursor.style.display='block';
+      gestureCursor.style.left=(rect.left+q[0])+'px';
+      gestureCursor.style.top=(rect.top+q[1])+'px';
+      if(type==='cursor'){
+        gestureStatus.textContent='☝️ Cursor move';
+        gestureLastPoint=null;gestureEraseSince=0;gestureErased=false;
+      }else if(type==='draw'){
+        gestureStatus.textContent='✌️ Drawing…';
+        if(!gestureLastPoint){
+          snap();gestureLastPoint=q;
+        }else{
+          const prev=gestureLastPoint;
+          const dist=Math.hypot(q[0]-prev[0],q[1]-prev[1]);
+          if(dist>1){
+            const path=makePath([prev,q],$('color').value,+$('size').value,1);
+            path.k='pen';objs.push(path);gestureLastPoint=q;draw();
+          }
+        }
+        gestureEraseSince=0;gestureErased=false;
+      }else if(type==='erase'){
+        gestureLastPoint=null;
+        if(!gestureEraseSince)gestureEraseSince=performance.now();
+        const held=performance.now()-gestureEraseSince;
+        gestureStatus.textContent=held<1400?'🖐️ Palm hold… '+Math.ceil((1400-held)/1000):'🗑 Page cleared';
+        if(held>=1400&&!gestureErased){
+          snap();objs=[];sel=null;store();draw();gestureErased=true;
+        }
+      }else{
+        gestureStatus.textContent='Haath ko camera ke saamne rakhein';
+        gestureLastPoint=null;gestureEraseSince=0;gestureErased=false;
+      }
+      gestureLast=type;
+    }else{
+      gestureStatus.textContent='Haath camera mein dikhayein';
+      gestureCursor.style.display='none';gestureLastPoint=null;gestureEraseSince=0;gestureErased=false;
+    }
+  }
+  gestureRAF=requestAnimationFrame(gestureLoop);
+}
+let gestureBusy=false;
+async function startGesture(){
+  gesturePanel.hidden=false;
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    gestureStatus.textContent='Yahan camera nahi chalega. Is page ko Chrome mein https link se kholein.';
+    return;
+  }
+  gestureBusy=true;
+  gestureStatus.textContent='Camera permission Allow karein…';
+  try{
+    // permission na ho to browser yahin popup dikhata hai
+    gestureStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+    gestureVideo.srcObject=gestureStream;
+    await gestureVideo.play();
+    gestureBtn.classList.add('on');
+  }catch(err){
+    stopGesture();
+    gesturePanel.hidden=false;
+    gestureStatus.textContent=err.name==='NotAllowedError'
+      ?'Permission band hai. Address bar ke paas site settings → Camera → Allow karein, phir 🖐️ dabayein.'
+      :'Camera nahi khula: '+err.name;
+    gestureBusy=false;return;
+  }
+  try{
+    gestureStatus.textContent='Camera on. Hand tracking load ho raha hai…';
+    await loadHandTracker();
+    gestureRunning=true;
+    gestureStatus.textContent='☝️ Cursor · ✌️ Draw · 🖐️ Clear';
+    gestureLoop();
+  }catch(err){
+    console.error(err);
+    gestureStatus.textContent='Camera on hai, par hand tracking load nahi hua. Internet check karein.';
+  }
+  gestureBusy=false;
+}
+function stopGesture(){
+  if(gestureLast==='draw')store();
+  gestureRunning=false;cancelAnimationFrame(gestureRAF);
+  if(gestureStream){gestureStream.getTracks().forEach(t=>t.stop());gestureStream=null}
+  gestureVideo.srcObject=null;gesturePanel.hidden=true;gestureCursor.style.display='none';
+  gestureBtn.classList.remove('on');gestureLastPoint=null;gestureEraseSince=0;gestureErased=false;
+  gestureLast=null;
+}
+gestureBtn.onclick=()=>{if(!gestureBusy)gestureStream?stopGesture():startGesture()};
 
 function resize(){cv.width=cv.clientWidth;cv.height=cv.clientHeight;draw()}
 addEventListener('resize',resize);resize();setTool('pen');show(0);
